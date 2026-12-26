@@ -1,9 +1,10 @@
+import os
 import sys
 import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from profinet_dcp import (
+from dcp import (
     DCP_IDENTIFY_RESPONSE_FRAME_ID,
     DCP_SIGNAL_FRAME_ID,
     _identify_request,
@@ -14,6 +15,7 @@ from profinet_dcp import (
     _send_frame,
     _signal_error_code,
     _signal_request,
+    analyze_pcap,
     get_interface_mac,
     get_network_interfaces,
 )

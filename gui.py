@@ -14,13 +14,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from profinet_dcp import (
+from dcp import (
     DCPError,
     PLCDevice,
     discover_plcs,
     get_network_interfaces,
     signal_plc,
 )
+from s7_status import S7StatusError, read_cpu_status
 
 
 class ScanWorker(QThread):
@@ -65,6 +66,35 @@ class SignalWorker(QThread):
             )
 
 
+class StatusWorker(QThread):
+    completed = Signal(bool, str)
+
+    def __init__(self, device: PLCDevice):
+        super().__init__()
+        self.device = device
+
+    def run(self) -> None:
+        try:
+            status = read_cpu_status(self.device.ip)
+        except (S7StatusError, OSError, TimeoutError, ValueError) as exc:
+            self.completed.emit(False, str(exc))
+            return
+
+        cpu_time = status.cpu_datetime.isoformat(sep=" ", timespec="seconds") if status.cpu_datetime else "indisponibil"
+        details = [
+            f"Stare CPU: {status.state}",
+            f"Ora CPU: {cpu_time}",
+        ]
+        if status.model:
+            details.append(f"Model: {status.model}")
+        if status.module_name:
+            details.append(f"Modul: {status.module_name}")
+        if status.serial_number:
+            details.append(f"Serie: {status.serial_number}")
+
+        self.completed.emit(True, "\n".join(details))
+
+
 class ProfinetWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -72,6 +102,7 @@ class ProfinetWindow(QMainWindow):
         self.resize(760, 480)
         self._scan_worker: ScanWorker | None = None
         self._signal_worker: SignalWorker | None = None
+        self._status_worker: StatusWorker | None = None
 
         self.interfaces = QListWidget()
         self.devices = QListWidget()
@@ -83,6 +114,9 @@ class ProfinetWindow(QMainWindow):
         self.signal_button = QPushButton("Probează conexiunea PLC")
         self.signal_button.clicked.connect(self._signal_selected)
         self.signal_button.setEnabled(False)
+        self.status_button = QPushButton("Verifică starea CPU")
+        self.status_button.clicked.connect(self._status_selected)
+        self.status_button.setEnabled(False)
 
         lists_layout = QHBoxLayout()
         interface_layout = QVBoxLayout()
@@ -97,6 +131,7 @@ class ProfinetWindow(QMainWindow):
         buttons_layout = QHBoxLayout()
         buttons_layout.addWidget(self.scan_button)
         buttons_layout.addWidget(self.signal_button)
+        buttons_layout.addWidget(self.status_button)
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -129,10 +164,44 @@ class ProfinetWindow(QMainWindow):
 
     def _update_controls(self, current=None, previous=None) -> None:
         busy = self._scan_worker is not None or self._signal_worker is not None
+        busy = busy or self._status_worker is not None
         self.interfaces.setEnabled(not busy)
         self.devices.setEnabled(not busy)
         self.scan_button.setEnabled(not busy and self._selected_interface() is not None)
         self.signal_button.setEnabled(not busy and self.devices.currentItem() is not None)
+        self.status_button.setEnabled(not busy and self.devices.currentItem() is not None)
+
+    def _status_selected(self) -> None:
+        item = self.devices.currentItem()
+        if item is None:
+            return
+
+        device = item.data(Qt.ItemDataRole.UserRole)
+        answer = QMessageBox.question(
+            self,
+            "Verifică starea CPU",
+            f"Citește stare, ora și informațiile CPU pentru {device.name} ({device.ip})?\n"
+            "Operația este read-only.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        self._status_worker = StatusWorker(device)
+        self._status_worker.completed.connect(self._status_finished)
+        self._status_worker.finished.connect(self._worker_finished)
+        self._status_worker.finished.connect(self._status_worker.deleteLater)
+        self.statusBar().showMessage(f"Interoghez starea CPU {device.ip}...")
+        self._update_controls()
+        self._status_worker.start()
+
+    def _status_finished(self, succeeded: bool, message: str) -> None:
+        self.statusBar().showMessage(message.replace("\n", " | "))
+        if succeeded:
+            QMessageBox.information(self, "Stare CPU", message)
+        else:
+            QMessageBox.critical(self, "Citire stare CPU eșuată", message)
 
     def _scan(self) -> None:
         interface = self._selected_interface()
@@ -204,11 +273,14 @@ class ProfinetWindow(QMainWindow):
             QMessageBox.critical(self, "Test PLC eșuat", message)
 
     def _worker_finished(self) -> None:
-        self._signal_worker = None
+        if self.sender() is self._status_worker:
+            self._status_worker = None
+        elif self.sender() is self._signal_worker:
+            self._signal_worker = None
         self._update_controls()
 
     def closeEvent(self, event) -> None:
-        for worker in (self._scan_worker, self._signal_worker):
+        for worker in (self._scan_worker, self._signal_worker, self._status_worker):
             if worker is not None:
                 worker.wait()
         event.accept()

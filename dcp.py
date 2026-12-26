@@ -5,6 +5,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 if sys.platform.startswith("linux"):
     import fcntl
@@ -28,6 +29,16 @@ class PLCDevice:
     name: str
     ip: str
     mac: str
+
+
+@dataclass(frozen=True)
+class DCPCaptureReport:
+    identify_requests: int
+    identify_responses: int
+    signal_requests: int
+    signal_responses: int
+    signal_error_codes: tuple[int, ...]
+    devices: tuple[PLCDevice, ...]
 
 
 def _scapy():
@@ -152,6 +163,90 @@ def _ethernet_payload(frame: bytes):
         payload_offset = 18
 
     return destination, source, ethertype, frame[payload_offset:]
+
+
+def analyze_pcap(path: str | Path) -> DCPCaptureReport:
+    pcap_path = Path(path)
+    data = pcap_path.read_bytes()
+    if len(data) < 24:
+        raise DCPError("Capture file is too small to be a valid PCAP.")
+
+    magics = {
+        b"\xd4\xc3\xb2\xa1": ("<", 1),
+        b"\xa1\xb2\xc3\xd4": (">", 1),
+        b"\x4d\x3c\xb2\xa1": ("<", 1000),
+        b"\xa1\xb2\x3c\x4d": (">", 1000),
+    }
+    magic = data[:4]
+    if magic not in magics:
+        raise DCPError("Unsupported capture format. Classic PCAP Ethernet is required.")
+
+    byte_order, _ = magics[magic]
+    link_type = struct.unpack(f"{byte_order}I", data[20:24])[0]
+    if link_type != 1:
+        raise DCPError("The capture is not Ethernet (PCAP link type 1).")
+
+    identify_requests = 0
+    identify_responses = 0
+    signal_requests = 0
+    signal_responses = 0
+    error_codes: list[int] = []
+    devices: dict[str, PLCDevice] = {}
+    offset = 24
+
+    while offset + 16 <= len(data):
+        _, _, captured_length, _ = struct.unpack(
+            f"{byte_order}IIII",
+            data[offset : offset + 16],
+        )
+        offset += 16
+        if captured_length <= 0 or offset + captured_length > len(data):
+            raise DCPError("The PCAP contains an invalid packet record.")
+
+        frame = data[offset : offset + captured_length]
+        offset += captured_length
+        ethernet = _ethernet_payload(frame)
+        if ethernet is None:
+            continue
+
+        _, source, ethertype, payload = ethernet
+        if ethertype != PROFINET_ETHERTYPE or len(payload) < 12:
+            continue
+
+        frame_id = payload[:2]
+        dcp = payload[2:]
+        service_id = dcp[0]
+        service_type = dcp[1]
+        data_length = int.from_bytes(dcp[8:10], "big")
+        block_data = dcp[10 : 10 + data_length]
+        if len(block_data) != data_length:
+            continue
+
+        if frame_id == DCP_IDENTIFY_FRAME_ID and service_id == 0x05 and service_type == 0x00:
+            identify_requests += 1
+        elif frame_id == DCP_IDENTIFY_RESPONSE_FRAME_ID and service_id == 0x05:
+            identify_responses += 1
+            if service_type == 0x01:
+                device = _parse_identify_device(source, block_data)
+                devices[device.mac] = device
+        elif frame_id == DCP_SIGNAL_FRAME_ID and service_id == 0x04:
+            if service_type == 0x00:
+                signal_requests += 1
+            elif service_type == 0x01:
+                signal_responses += 1
+                for option, suboption, block in _dcp_blocks(block_data):
+                    if option == 0x05 and suboption == 0x04:
+                        if len(block) >= 3:
+                            error_codes.append(block[2])
+
+    return DCPCaptureReport(
+        identify_requests=identify_requests,
+        identify_responses=identify_responses,
+        signal_requests=signal_requests,
+        signal_responses=signal_responses,
+        signal_error_codes=tuple(error_codes),
+        devices=tuple(devices.values()),
+    )
 
 
 def _parse_dcp_response(
@@ -347,3 +442,27 @@ def signal_plc(
             return True
 
     return False
+
+
+def _main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] in ("--analyze-pcap", "--poc"):
+        try:
+            report = analyze_pcap(sys.argv[2])
+        except (DCPError, OSError, ValueError) as exc:
+            print(f"Analysis failed: {exc}")
+            return 1
+
+        print(f"DCP Identify requests: {report.identify_requests}")
+        print(f"DCP Identify responses: {report.identify_responses}")
+        print(f"DCP Signal requests: {report.signal_requests}")
+        print(f"DCP Signal responses: {report.signal_responses}")
+        print(f"DCP Signal error codes: {report.signal_error_codes or 'none'}")
+        for device in report.devices:
+            print(f"PLC: {device.name} | {device.ip} | {device.mac}")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
