@@ -1,4 +1,3 @@
-import socket
 import sys
 
 from PySide6.QtCore import QThread, Qt, Signal
@@ -15,7 +14,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from profinet_dcp import DCPError, PLCDevice, discover_plcs, signal_plc
+from profinet_dcp import (
+    DCPError,
+    PLCDevice,
+    discover_plcs,
+    get_network_interfaces,
+    signal_plc,
+)
 
 
 class ScanWorker(QThread):
@@ -104,13 +109,13 @@ class ProfinetWindow(QMainWindow):
 
     def _load_interfaces(self) -> None:
         try:
-            interfaces = socket.if_nameindex()
-        except OSError as exc:
+            interfaces = get_network_interfaces()
+        except (DCPError, OSError) as exc:
             self.statusBar().showMessage(f"Nu pot lista interfețele de rețea: {exc}")
             return
 
-        for index, name in interfaces:
-            item = QListWidgetItem(f"{name} (index {index})")
+        for name, label in interfaces:
+            item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, name)
             self.interfaces.addItem(item)
 

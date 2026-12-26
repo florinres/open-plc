@@ -1,10 +1,13 @@
-import fcntl
 import ipaddress
 import secrets
 import socket
 import struct
+import sys
 import time
 from dataclasses import dataclass
+
+if sys.platform.startswith("linux"):
+    import fcntl
 
 
 ETH_P_ALL = 0x0003
@@ -27,7 +30,52 @@ class PLCDevice:
     mac: str
 
 
+def _scapy():
+    try:
+        from scapy.all import conf, get_if_hwaddr
+        from scapy.error import Scapy_Exception
+    except ImportError as exc:
+        raise DCPError(
+            "Windows packet capture requires Scapy and Npcap. Install the project "
+            "requirements and Npcap, then run the application as Administrator."
+        ) from exc
+    return conf, get_if_hwaddr, Scapy_Exception
+
+
+def get_network_interfaces() -> list[tuple[str, str]]:
+    if sys.platform.startswith("linux"):
+        return [
+            (name, f"{name} (index {index})")
+            for index, name in socket.if_nameindex()
+        ]
+    if sys.platform == "win32":
+        conf, _, scapy_exception = _scapy()
+        try:
+            return [
+                (interface.name, f"{interface.description} ({interface.name})")
+                for interface in conf.ifaces.values()
+            ]
+        except scapy_exception as exc:
+            raise DCPError(f"Could not list Windows network interfaces: {exc}") from exc
+    raise DCPError(f"Unsupported operating system: {sys.platform}")
+
+
 def get_interface_mac(interface: str) -> bytes:
+    if sys.platform == "win32":
+        _, get_if_hwaddr, scapy_exception = _scapy()
+        try:
+            mac = bytes.fromhex(get_if_hwaddr(interface).replace(":", ""))
+            if len(mac) != 6:
+                raise ValueError
+            return mac
+        except scapy_exception as exc:
+            raise DCPError(f"Could not read the MAC address for {interface}: {exc}") from exc
+        except ValueError as exc:
+            raise DCPError(f"Invalid MAC address for network interface: {interface}") from exc
+
+    if not sys.platform.startswith("linux"):
+        raise DCPError(f"Unsupported operating system: {sys.platform}")
+
     encoded_name = interface.encode("ascii")
     if not encoded_name or len(encoded_name) > 15:
         raise ValueError("Invalid Linux network interface name")
@@ -38,7 +86,25 @@ def get_interface_mac(interface: str) -> bytes:
     return result[18:24]
 
 
-def _raw_socket(interface: str) -> socket.socket:
+def _raw_socket(interface: str):
+    if sys.platform == "win32":
+        conf, _, scapy_exception = _scapy()
+        try:
+            return conf.L2socket(iface=interface)
+        except OSError as exc:
+            raise DCPError(
+                "Could not open the network interface. Ensure Npcap is installed "
+                "and run the application as Administrator."
+            ) from exc
+        except scapy_exception as exc:
+            raise DCPError(
+                "Could not open the network interface. Ensure Npcap is installed "
+                "and run the application as Administrator."
+            ) from exc
+
+    if not sys.platform.startswith("linux"):
+        raise DCPError(f"Unsupported operating system: {sys.platform}")
+
     raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
     try:
         raw.bind((interface, 0))
@@ -46,6 +112,29 @@ def _raw_socket(interface: str) -> socket.socket:
         raw.close()
         raise
     return raw
+
+
+def _send_frame(raw, frame: bytes) -> None:
+    if sys.platform == "win32":
+        from scapy.all import Ether
+
+        raw.send(Ether(frame))
+    else:
+        raw.sendall(frame)
+
+
+def _receive_frame(raw, timeout: float) -> bytes | None:
+    if sys.platform == "win32":
+        from scapy.all import sniff
+
+        packets = sniff(opened_socket=raw, count=1, timeout=timeout, store=True)
+        return bytes(packets[0]) if packets else None
+
+    raw.settimeout(timeout)
+    try:
+        return raw.recv(65535)
+    except (TimeoutError, socket.timeout):
+        return None
 
 
 def _ethernet_payload(frame: bytes):
@@ -147,13 +236,11 @@ def discover_plcs(interface: str, timeout: float = 5.0) -> list[PLCDevice]:
     devices: dict[str, PLCDevice] = {}
 
     with _raw_socket(interface) as raw:
-        raw.sendall(_identify_request(local_mac, xid))
+        _send_frame(raw, _identify_request(local_mac, xid))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            raw.settimeout(min(0.25, deadline - time.monotonic()))
-            try:
-                frame = raw.recv(65535)
-            except TimeoutError:
+            frame = _receive_frame(raw, min(0.25, deadline - time.monotonic()))
+            if frame is None:
                 continue
 
             response = _parse_dcp_response(
@@ -245,13 +332,11 @@ def signal_plc(
     xid = secrets.token_bytes(4)
 
     with _raw_socket(interface) as raw:
-        raw.sendall(_signal_request(local_mac, remote_mac, xid))
+        _send_frame(raw, _signal_request(local_mac, remote_mac, xid))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            raw.settimeout(min(0.25, deadline - time.monotonic()))
-            try:
-                frame = raw.recv(65535)
-            except TimeoutError:
+            frame = _receive_frame(raw, min(0.25, deadline - time.monotonic()))
+            if frame is None:
                 continue
 
             error_code = _signal_error_code(frame, local_mac, remote_mac, xid)

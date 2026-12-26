@@ -1,9 +1,8 @@
 # Open PLC
 
-A small Linux desktop utility for discovering PROFINET PLCs and testing their
+A small desktop utility for discovering PROFINET PLCs and testing their
 identification LED. It implements the limited DCP traffic it needs directly
-with Python's standard-library raw packet sockets; it does not depend on
-`profinet-py`.
+with raw Ethernet packet sockets; it does not depend on `profinet-py`.
 
 ## Features
 
@@ -18,10 +17,11 @@ not read or write PLC process data, change network settings, or reset devices.
 
 ## Requirements
 
-- Linux with `AF_PACKET` support
+- Linux, or Windows with Npcap installed
 - Python 3.10+
 - PySide6
-- Permission to open raw Ethernet sockets (`CAP_NET_RAW`, usually root)
+- Permission to open raw Ethernet sockets (`CAP_NET_RAW` on Linux, usually root;
+  Administrator privileges on Windows)
 
 ## Run
 
@@ -29,15 +29,32 @@ not read or write PLC process data, change network settings, or reset devices.
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
-sudo .venv/bin/python profinet_gui.py
+.venv/bin/python profinet_gui.py
 ```
+
+On Linux, run the final command with `sudo` if your user does not have
+`CAP_NET_RAW`.
+
+On Windows, install [Npcap](https://npcap.com/#download), then from
+PowerShell run:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python .\profinet_gui.py
+```
+
+Run PowerShell as Administrator so the application can capture and send raw
+Ethernet packets. If PowerShell blocks activation, run the commands using
+`.venv\Scripts\python.exe` directly instead.
 
 In the GUI, select the interface connected to the PLC network, click
 **Scanează PLC-uri în rețea**, select a discovered PLC, then click
 **Probează conexiunea PLC** and confirm the signal.
 
 The GUI needs access to the desktop session when run with elevated privileges.
-Only run it with `sudo` if you trust the source code.
+Only run it with elevated privileges if you trust the source code.
 
 ## Tests
 

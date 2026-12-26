@@ -1,4 +1,7 @@
+import sys
+import types
 import unittest
+from unittest.mock import MagicMock, patch
 
 from profinet_dcp import (
     DCP_IDENTIFY_RESPONSE_FRAME_ID,
@@ -6,8 +9,13 @@ from profinet_dcp import (
     _identify_request,
     _parse_identify_device,
     _parse_dcp_response,
+    _raw_socket,
+    _receive_frame,
+    _send_frame,
     _signal_error_code,
     _signal_request,
+    get_interface_mac,
+    get_network_interfaces,
 )
 
 
@@ -89,6 +97,58 @@ class ProfinetDCPTests(unittest.TestCase):
         frame = vlan_frame(DCP_SIGNAL_FRAME_ID + dcp)
 
         self.assertEqual(_signal_error_code(frame, LOCAL_MAC, PLC_MAC, XID), 2)
+
+
+class WindowsBackendTests(unittest.TestCase):
+    def test_windows_uses_scapy_for_interfaces_and_ethernet_io(self):
+        interface = types.SimpleNamespace(
+            name="\\Device\\NPF_{1234}",
+            description="Ethernet",
+        )
+        raw_socket = MagicMock()
+        packet = bytes.fromhex("010203")
+        scapy_all = types.ModuleType("scapy.all")
+        scapy_all.conf = types.SimpleNamespace(
+            ifaces={"ethernet": interface},
+            L2socket=MagicMock(return_value=raw_socket),
+        )
+        scapy_all.get_if_hwaddr = MagicMock(return_value="02:00:00:00:00:01")
+        scapy_all.Ether = MagicMock(return_value="ethernet-packet")
+        scapy_all.sniff = MagicMock(return_value=[packet])
+        scapy_error = types.ModuleType("scapy.error")
+
+        class ScapyException(Exception):
+            pass
+
+        scapy_error.Scapy_Exception = ScapyException
+        scapy = types.ModuleType("scapy")
+        scapy.__path__ = []
+        modules = {
+            "scapy": scapy,
+            "scapy.all": scapy_all,
+            "scapy.error": scapy_error,
+        }
+
+        with patch.dict(sys.modules, modules), patch("profinet_dcp.sys.platform", "win32"):
+            self.assertEqual(
+                get_network_interfaces(),
+                [(interface.name, f"Ethernet ({interface.name})")],
+            )
+            self.assertEqual(get_interface_mac(interface.name), LOCAL_MAC)
+            self.assertIs(_raw_socket(interface.name), raw_socket)
+
+            _send_frame(raw_socket, b"frame")
+            self.assertEqual(_receive_frame(raw_socket, 0.1), packet)
+
+        scapy_all.conf.L2socket.assert_called_once_with(iface=interface.name)
+        scapy_all.Ether.assert_called_once_with(b"frame")
+        raw_socket.send.assert_called_once_with("ethernet-packet")
+        scapy_all.sniff.assert_called_once_with(
+            opened_socket=raw_socket,
+            count=1,
+            timeout=0.1,
+            store=True,
+        )
 
 
 if __name__ == "__main__":
